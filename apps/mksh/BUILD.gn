@@ -35,9 +35,53 @@ group("mksh") {
   deps = [ ":build_mksh" ]
 }
 
-copy("copy_mksh_src") {
-  sources = MKSH_SRC_DIR
-  outputs = [ "$target_out_dir/mksh_build" ]
+# Idempotent, content-aware sync of the mksh source tree (same problem
+# and same solution as apps/toybox:copy_toybox_src).
+#
+# The former copy() target generated `cp -afd <src> <dst>`: a directory
+# is not a valid copy source, and when ninja re-ran the edge (e.g. after
+# git clean -fdx / repo sync refreshed the source dir mtime), GNU cp's
+# "copy into an existing directory" semantics hit the mksh binary left
+# over by the previous `Build.sh -r` and failed with:
+#   cp: cannot overwrite non-directory '.../mksh_build/mksh'
+#       with directory '../../../third_party/mksh'
+#
+# Replaced by action + copy_mksh_src.py:
+#   * Content-aware: files matching the source are not rewritten and
+#     their mtimes stay put; together with restat, downstream targets
+#     are not retriggered without a real change.
+#   * Existing build products in the destination dir (mksh binary,
+#     *.o, Rebuild.sh, ...) are always preserved.
+#   * A full-tree per-file depfile is written: with only a directory
+#     node in inputs, ninja just stats the top dir mtime, so changes to
+#     deep files would go unnoticed; the depfile makes any real change
+#     re-run this sync, and the content-aware sync then updates only
+#     what actually changed.
+#   * restat is enabled for every action by default (gn help action:
+#     "GN sets Ninja's flag 'restat = 1' for all action commands"), so
+#     re-running with 0 updated files does not dirty build_mksh.
+#   * The edge output is a dedicated stamp file instead of the
+#     mksh_build directory: build_mksh runs `Build.sh -r` inside that
+#     directory, which refreshes its mtime on every build and would
+#     keep the downstream stamp permanently dirty, forcing a mksh
+#     rebuild on every incremental build. The stamp is rewritten only
+#     when the sync really updated files.
+action("copy_mksh_src") {
+  script = "copy_mksh_src.py"
+  inputs = MKSH_SRC_DIR
+  depfile = "$target_gen_dir/$target_name.d"
+  sync_stamp = "$target_out_dir/copy_mksh_sync.stamp"
+  args = [
+    "--src-dir",
+    rebase_path(MKSH_SRC_DIR[0]),
+    "--dst-dir",
+    rebase_path("$target_out_dir/mksh_build"),
+    "--depfile",
+    rebase_path(depfile, root_build_dir),
+    "--stamp",
+    rebase_path(sync_stamp, root_build_dir),
+  ]
+  outputs = [ sync_stamp ]
 }
 
 build_ext_component("build_mksh") {
